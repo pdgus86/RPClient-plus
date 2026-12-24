@@ -32,7 +32,28 @@ import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ForkRight
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Refresh
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.material.icons.automirrored.rounded.VolumeOff
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.RecordVoiceOver
+import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.core.content.ContextCompat
+import me.kafuuneko.rpclient.feature.voicesettings.VoiceSettingsActivity
+import me.kafuuneko.rpclient.libs.voice.SpeechInput
+import me.kafuuneko.rpclient.libs.voice.VoiceManager
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -101,6 +122,10 @@ import me.kafuuneko.rpclient.ui.widgets.RpMarqueeText
 import me.kafuuneko.rpclient.ui.widgets.pageInteractivePillBorder
 import me.kafuuneko.rpclient.ui.widgets.pageInteractivePillColor
 import me.kafuuneko.rpclient.utils.toPreview
+import android.speech.RecognizerIntent
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 
 private const val AGENT_LIVE_MESSAGE_PREFIX = "agent-live-"
 
@@ -432,6 +457,25 @@ private fun CustomChatTopBar(
                     },
                 )
             }
+            val voiceContext = LocalContext.current
+            IconButton(
+                onClick = {
+                    voiceContext.startActivity(
+                        Intent(
+                            voiceContext,
+                            VoiceSettingsActivity::class.java,
+                        ),
+                    )
+                },
+                modifier = Modifier.size(36.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.RecordVoiceOver,
+                    contentDescription = "Voice settings",
+                    modifier = Modifier.size(20.dp),
+                    tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.72f),
+                )
+            }
             IconButton(
                 onClick = { ChatUiIntent.OpenChatSettings.emit() },
                 enabled = settingsEnabled,
@@ -636,6 +680,16 @@ private fun RowScope.ChatMessageActions(
     isFirstMessage: Boolean,
     emit: ChatUiIntent.() -> Unit,
 ) {
+    if (message.role == MessageRole.Assistant) {
+        val speaking by VoiceManager.speaking.collectAsState()
+        ConversationMessageActionButton(
+            icon = if (speaking) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
+            contentDescription = if (speaking) "Stop speaking" else "Read aloud",
+            onClick = {
+                if (speaking) VoiceManager.stop() else VoiceManager.speakNow(message.content)
+            },
+        )
+    }
     // 全部消息均支持复制与编辑。
     ConversationMessageActionButton(
         icon = Icons.Rounded.ContentCopy,
@@ -679,6 +733,81 @@ private fun ChatInputBar(
     imageState: MessageImageState,
     emit: ChatUiIntent.() -> Unit,
 ) {
+    val hapticFeedback = LocalHapticFeedback.current
+    val micContext = LocalContext.current
+    var listening by remember { mutableStateOf(false) }
+    val currentDraft by rememberUpdatedState(draft)
+    val currentEmit by rememberUpdatedState(emit)
+    var micBase by remember { mutableStateOf("") }
+    // 把识别出的文字写入草稿；开启“说完即发送”时随即发送，回复由 VoiceManager 自动朗读（不自动再次开麦）。
+    val deliverSpeech: (String) -> Unit = { text ->
+        if (text.isNotBlank()) {
+            currentEmit(ChatUiIntent.ChangeInputDraft(joinDraft(micBase, text)))
+            if (VoiceManager.autoSend) currentEmit(ChatUiIntent.SendMessage)
+        }
+    }
+    val currentDeliverSpeech by rememberUpdatedState(deliverSpeech)
+    // 识别服务不可用时退回系统语音输入界面（谷歌/三星自带的弹窗），保证仍能语音输入。
+    val systemSpeechUi =
+        rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            val text = result.data
+                ?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+                ?.firstOrNull()
+                .orEmpty()
+            currentDeliverSpeech(text)
+        }
+    val speechInput = remember {
+        SpeechInput(
+            context = micContext,
+            onPartial = { text ->
+                currentEmit(ChatUiIntent.ChangeInputDraft(joinDraft(micBase, text)))
+            },
+            onFinal = { text -> currentDeliverSpeech(text) },
+            onEnd = { listening = false },
+            onError = { error ->
+                // 部分结果已写入草稿时，失败后恢复说话前的草稿，避免半句残留。
+                currentEmit(ChatUiIntent.ChangeInputDraft(micBase))
+                Toast.makeText(micContext, error.message, Toast.LENGTH_LONG).show()
+                if (error.fallbackToSystemUi) launchSystemSpeechUi(micContext, systemSpeechUi)
+            },
+        )
+    }
+    DisposableEffect(Unit) { onDispose { speechInput.destroy() } }
+    val startMic = {
+        micBase = currentDraft
+        if (!speechInput.available) {
+            // 没有可绑定的识别服务：直接使用系统语音输入界面。
+            launchSystemSpeechUi(micContext, systemSpeechUi)
+        } else if (speechInput.start()) {
+            listening = true
+        } else {
+            // 识别器启动失败时不进入监听状态，改用系统语音输入界面，避免页面崩溃或静默失败。
+            Toast.makeText(micContext, "Mic didn't start. Opening the system voice input…", Toast.LENGTH_LONG).show()
+            launchSystemSpeechUi(micContext, systemSpeechUi)
+        }
+    }
+    val micPermission =
+        rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (granted) startMic()
+            else Toast.makeText(
+                micContext,
+                "Microphone permission is needed for voice input. Turn it on in Settings > Apps > RPClient > Permissions.",
+                Toast.LENGTH_LONG,
+            ).show()
+        }
+    val onMicClick = {
+        if (listening) {
+            speechInput.stop()
+        } else if (ContextCompat.checkSelfPermission(
+                micContext,
+                Manifest.permission.RECORD_AUDIO,
+            ) == PackageManager.PERMISSION_GRANTED
+        ) {
+            startMic()
+        } else {
+            micPermission.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
     // 代写期间保留输入区和选择能力，具体状态继续由单聊页面管理。
     ConversationComposer(
         draft = draft,
@@ -687,9 +816,41 @@ private fun ChatInputBar(
         isGenerating = isGenerating,
         inputEnabled = !isGenerating || writingState != null,
         readOnly = writingState != null,
+        trailingIcon = {
+            IconButton(
+                onClick = {
+                    hapticFeedback.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    onMicClick()
+                },
+                enabled = !isGenerating && !imageState.loadState.isSubmitting,
+            ) {
+                Icon(
+                    imageVector = if (listening) Icons.Rounded.Stop else Icons.Rounded.Mic,
+                    contentDescription = if (listening) "Stop listening" else "Speak",
+                    tint = if (listening) {
+                        MaterialTheme.colorScheme.error
+                    } else {
+                        MaterialTheme.colorScheme.primary
+                    },
+                )
+            }
+        },
         onDraftChange = { ChatUiIntent.ChangeInputDraft(it).emit() },
-        onSend = { ChatUiIntent.SendMessage.emit() },
-        onStop = { ChatUiIntent.StopGeneration.emit() },
+        onSend = {
+            // 发送时结束语音听写，避免迟到的识别结果回填已清空的草稿或重复发送。
+            if (listening) {
+                speechInput.destroy()
+                listening = false
+            }
+            ChatUiIntent.SendMessage.emit()
+        },
+        onStop = {
+            if (listening) {
+                speechInput.destroy()
+                listening = false
+            }
+            ChatUiIntent.StopGeneration.emit()
+        },
         onImageAction = { ChatUiIntent.ImageAction(it).emit() },
         beforeActions = {
             writingState?.let {
@@ -902,3 +1063,28 @@ private fun PreviewImageMessages(examples: List<Pair<Int, Boolean>>) {
         }
     }
 }
+
+/** 打开系统语音输入界面；设备上连界面都没有时提示用户。 */
+private fun launchSystemSpeechUi(
+    context: android.content.Context,
+    launcher: androidx.activity.result.ActivityResultLauncher<Intent>,
+) {
+    VoiceManager.stop()
+    val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+        putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+        putExtra(RecognizerIntent.EXTRA_LANGUAGE, java.util.Locale.getDefault().toLanguageTag())
+        putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak")
+    }
+    try {
+        launcher.launch(intent)
+    } catch (_: android.content.ActivityNotFoundException) {
+        Toast.makeText(
+            context,
+            "No speech recognition on this phone. Install or enable Google speech services.",
+            Toast.LENGTH_LONG,
+        ).show()
+    }
+}
+
+private fun joinDraft(base: String, spoken: String): String =
+    if (base.isBlank()) spoken else base.trimEnd() + " " + spoken

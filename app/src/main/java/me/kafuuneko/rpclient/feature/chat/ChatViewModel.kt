@@ -140,6 +140,7 @@ import me.kafuuneko.rpclient.libs.room.repository.LorebookRepository
 import me.kafuuneko.rpclient.libs.room.repository.PromptPresetRepository
 import me.kafuuneko.rpclient.libs.room.repository.UserPersonaRepository
 import me.kafuuneko.rpclient.libs.vector.VectorRecallTurn
+import me.kafuuneko.rpclient.libs.voice.VoiceManager
 import me.kafuuneko.rpclient.model.ChatWritingState
 import me.kafuuneko.rpclient.model.GenerationFailureAction
 import me.kafuuneko.rpclient.model.MessageHistoryLoadState
@@ -3214,6 +3215,8 @@ class ChatViewModel : CoreViewModelWithEvent<ChatUiIntent, ChatUiState>(
         )
         mActiveStreamingGeneration = active
         var streamCompleted = false
+        val speakThis = output.source() == ChatMessage.Source.Char
+        if (speakThis) VoiceManager.streamStart(token)
         try {
             // 若为创建新消息，在数据库创建占位记录（支持取消时无痕删除）
             if (output is GenerationOutput.Create) {
@@ -3242,6 +3245,7 @@ class ChatViewModel : CoreViewModelWithEvent<ChatUiIntent, ChatUiState>(
                     is LLMStreamEvent.Delta -> {
                         active = active.copy(content = active.content + event.content)
                         mActiveStreamingGeneration = active
+                        if (speakThis) VoiceManager.streamUpdate(token, active.content)
                         // 计算用于 UI 实时展示的正则替换文本（Display 阶段正则）
                         val displayContent = applyStreamingDisplayRegex(active)
                         val uiState = getOrNull<ChatUiState.Normal>() ?: return@collect
@@ -3267,6 +3271,7 @@ class ChatViewModel : CoreViewModelWithEvent<ChatUiIntent, ChatUiState>(
             }
             streamCompleted = true
         } finally {
+            if (speakThis) VoiceManager.streamEnd(token, active.content)
             finishOrdinaryStream(active, streamCompleted)
         }
         refreshUiState(sessionId = sessionId, generationState = ChatGenerationState.Idle)

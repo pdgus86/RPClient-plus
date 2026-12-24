@@ -186,6 +186,7 @@ class RPClientApp : Application(), SingletonImageLoader.Factory {
         // 恢复后的前台重启页运行在独立进程，只有主进程可以打开偏好和数据库。
         val processName = resolveCurrentProcessName()
         if (processName != null && processName != applicationInfo.processName) return
+        me.kafuuneko.rpclient.libs.voice.VoiceManager.init(this)
         Kotpref.init(this)
         val koinApplication = startKoin {
             androidContext(this@RPClientApp)

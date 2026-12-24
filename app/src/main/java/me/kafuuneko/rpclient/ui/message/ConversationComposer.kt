@@ -72,6 +72,7 @@ internal fun ConversationComposer(
     onImageAction: (MessageImageAction) -> Unit,
     inputEnabled: Boolean = !isGenerating,
     readOnly: Boolean = false,
+    trailingIcon: (@Composable () -> Unit)? = null,
     beforeActions: @Composable () -> Unit = {},
     actions: @Composable RowScope.() -> Unit,
 ) {
@@ -126,6 +127,7 @@ internal fun ConversationComposer(
                 isGenerating = isGenerating,
                 inputEnabled = inputEnabled,
                 readOnly = readOnly,
+                trailingIcon = trailingIcon,
                 onSend = onSend,
                 onStop = onStop,
                 onImageAction = onImageAction,
@@ -143,6 +145,7 @@ private fun ConversationInputRow(
     isGenerating: Boolean,
     inputEnabled: Boolean,
     readOnly: Boolean,
+    trailingIcon: (@Composable () -> Unit)? = null,
     onSend: () -> Unit,
     onStop: () -> Unit,
     onImageAction: (MessageImageAction) -> Unit,
@@ -185,6 +188,7 @@ private fun ConversationInputRow(
                     )
                 }
             },
+            trailingIcon = trailingIcon,
             placeholder = {
                 Text(
                     text = placeholder,
