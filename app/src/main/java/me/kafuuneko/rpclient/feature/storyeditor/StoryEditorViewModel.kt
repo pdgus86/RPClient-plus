@@ -127,6 +127,7 @@ import me.kafuuneko.rpclient.libs.story.prepareStoryContinuationText
 import me.kafuuneko.rpclient.libs.story.storyTextHash
 import org.koin.core.component.KoinComponent
 import org.koin.core.component.inject
+import me.kafuuneko.rpclient.libs.voice.VoiceManager
 
 /**
  * 分卷/章节故事编辑器（Story Editor）的 ViewModel（状态持有者与业务控制器）。
@@ -2285,6 +2286,8 @@ class StoryEditorViewModel : CoreViewModelWithEvent<StoryEditorUiIntent, StoryEd
         var active = initial
         val generatedText = StringBuilder()
         var applyingResult = false
+        val narrate = AppModel.streamEnabled
+        if (narrate) VoiceManager.streamStart(initial.token)
         try {
             // 分发流式与非流式调用
             if (AppModel.streamEnabled) {
@@ -2316,6 +2319,7 @@ class StoryEditorViewModel : CoreViewModelWithEvent<StoryEditorUiIntent, StoryEd
                             active = active.copy(streamState = StoryStreamState.Writing)
                             mActiveGeneration = active
                             updateStreamingPreview(active, generatedText)
+                            if (narrate) VoiceManager.streamUpdate(initial.token, generatedText.toString())
                         }
 
                         is LLMStreamEvent.Finished -> Unit
@@ -2329,6 +2333,7 @@ class StoryEditorViewModel : CoreViewModelWithEvent<StoryEditorUiIntent, StoryEd
                 )
                 generatedText.append(response.content)
                 active = active.copy(streamState = StoryStreamState.Writing)
+                VoiceManager.replyComplete(response.content)
             }
             mStreamingPreviewJob?.cancel()
             active = active.copy(partialText = generatedText.toString())
@@ -2361,6 +2366,7 @@ class StoryEditorViewModel : CoreViewModelWithEvent<StoryEditorUiIntent, StoryEd
                 dialogState = guideDialog ?: StoryEditorDialogState.None,
             )
         } finally {
+            if (narrate) VoiceManager.streamEnd(initial.token, generatedText.toString())
             mStreamingPreviewJob?.cancel()
             if (mActiveGeneration?.token === initial.token) mActiveGeneration = null
         }
