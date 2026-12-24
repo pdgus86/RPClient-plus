@@ -32,7 +32,28 @@ import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ForkRight
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Refresh
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.material.icons.automirrored.rounded.VolumeOff
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.RecordVoiceOver
+import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.core.content.ContextCompat
+import me.kafuuneko.rpclient.feature.voicesettings.VoiceSettingsActivity
+import me.kafuuneko.rpclient.libs.voice.SpeechInput
+import me.kafuuneko.rpclient.libs.voice.VoiceManager
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -432,6 +453,25 @@ private fun CustomChatTopBar(
                     },
                 )
             }
+            val voiceContext = LocalContext.current
+            IconButton(
+                onClick = {
+                    voiceContext.startActivity(
+                        Intent(
+                            voiceContext,
+                            VoiceSettingsActivity::class.java,
+                        ),
+                    )
+                },
+                modifier = Modifier.size(36.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.RecordVoiceOver,
+                    contentDescription = "Voice settings",
+                    modifier = Modifier.size(20.dp),
+                    tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.72f),
+                )
+            }
             IconButton(
                 onClick = { ChatUiIntent.OpenChatSettings.emit() },
                 enabled = settingsEnabled,
@@ -636,6 +676,16 @@ private fun RowScope.ChatMessageActions(
     isFirstMessage: Boolean,
     emit: ChatUiIntent.() -> Unit,
 ) {
+    if (message.role == MessageRole.Assistant) {
+        val speaking by VoiceManager.speaking.collectAsState()
+        ConversationMessageActionButton(
+            icon = if (speaking) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
+            contentDescription = if (speaking) "Stop speaking" else "Read aloud",
+            onClick = {
+                if (speaking) VoiceManager.stop() else VoiceManager.speakNow(message.content)
+            },
+        )
+    }
     // 全部消息均支持复制与编辑。
     ConversationMessageActionButton(
         icon = Icons.Rounded.ContentCopy,
@@ -679,6 +729,55 @@ private fun ChatInputBar(
     imageState: MessageImageState,
     emit: ChatUiIntent.() -> Unit,
 ) {
+    val hapticFeedback = LocalHapticFeedback.current
+    val micContext = LocalContext.current
+    var listening by remember { mutableStateOf(false) }
+    val currentDraft by rememberUpdatedState(draft)
+    val currentEmit by rememberUpdatedState(emit)
+    var micBase by remember { mutableStateOf("") }
+    val speechInput = remember {
+        SpeechInput(
+            context = micContext,
+            onPartial = { text ->
+                val combined = if (micBase.isBlank()) text else micBase.trimEnd() + " " + text
+                currentEmit(ChatUiIntent.ChangeInputDraft(combined))
+            },
+            onFinal = { text ->
+                if (text.isNotBlank()) {
+                    val combined = if (micBase.isBlank()) text else micBase.trimEnd() + " " + text
+                    currentEmit(ChatUiIntent.ChangeInputDraft(combined))
+                    if (VoiceManager.autoSend) currentEmit(ChatUiIntent.SendMessage)
+                }
+            },
+            onEnd = { listening = false },
+        )
+    }
+    DisposableEffect(Unit) { onDispose { speechInput.destroy() } }
+    val startMic = {
+        micBase = currentDraft
+        if (speechInput.start()) {
+            listening = true
+        } else {
+            Toast.makeText(micContext, "Voice input failed to start", Toast.LENGTH_SHORT).show()
+        }
+    }
+    val micPermission =
+        rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (granted) startMic()
+        }
+    val onMicClick = {
+        if (listening) {
+            speechInput.stop()
+        } else if (ContextCompat.checkSelfPermission(
+                micContext,
+                Manifest.permission.RECORD_AUDIO,
+            ) == PackageManager.PERMISSION_GRANTED
+        ) {
+            startMic()
+        } else {
+            micPermission.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
     // 代写期间保留输入区和选择能力，具体状态继续由单聊页面管理。
     ConversationComposer(
         draft = draft,
@@ -687,9 +786,41 @@ private fun ChatInputBar(
         isGenerating = isGenerating,
         inputEnabled = !isGenerating || writingState != null,
         readOnly = writingState != null,
+        trailingIcon = {
+            IconButton(
+                onClick = {
+                    hapticFeedback.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    onMicClick()
+                },
+                enabled = !isGenerating && !imageState.loadState.isSubmitting,
+            ) {
+                Icon(
+                    imageVector = if (listening) Icons.Rounded.Stop else Icons.Rounded.Mic,
+                    contentDescription = if (listening) "Stop listening" else "Speak",
+                    tint = if (listening) {
+                        MaterialTheme.colorScheme.error
+                    } else {
+                        MaterialTheme.colorScheme.primary
+                    },
+                )
+            }
+        },
         onDraftChange = { ChatUiIntent.ChangeInputDraft(it).emit() },
-        onSend = { ChatUiIntent.SendMessage.emit() },
-        onStop = { ChatUiIntent.StopGeneration.emit() },
+        onSend = {
+            // 发送时结束语音听写，避免迟到的识别结果回填已清空的草稿或重复发送。
+            if (listening) {
+                speechInput.destroy()
+                listening = false
+            }
+            ChatUiIntent.SendMessage.emit()
+        },
+        onStop = {
+            if (listening) {
+                speechInput.destroy()
+                listening = false
+            }
+            ChatUiIntent.StopGeneration.emit()
+        },
         onImageAction = { ChatUiIntent.ImageAction(it).emit() },
         beforeActions = {
             writingState?.let {
